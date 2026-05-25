@@ -1,0 +1,400 @@
+Agent Skills 生产级开发全指南
+Agent Skills 是智能体的原子化、可复用、可执行任务单元，核心遵循单一职责、标准化接口、隔离运行、可注册编排四大原则，是承接 MCP 调度、落地业务能力的核心层。以下从开发规范、核心架构、开发流程、实战实现、生产级优化、常见技能类型六个维度，讲透 Agent Skills 从开发到落地的全流程，兼顾通用性和生产级要求。
+一、Agent Skills 核心开发规范（必守原则）
+生产级技能开发的核心是标准化和复用性，所有技能必须遵循统一规范，否则无法被 MCP 统一调度、编排和管理，这是开发的前提。
+1. 核心设计原则
+原则	具体要求
+单一职责	一个技能只实现一个核心功能（如「Excel 解析」不包含「Excel 生成」，「MySQL 查询」不包含「MySQL 写入」），避免大而全。
+无状态	技能本身不存储任何上下文 / 会话数据，所有依赖的参数、上下文均由 MCP 传入，便于水平扩容。
+幂等性	支持重复调用（如 MCP 重试机制），多次调用同一技能不会产生重复结果 / 副作用（通过 taskId / 请求 ID 去重）。
+标准化接口	所有技能的入参、出参、异常返回遵循统一 JSON 格式，与 MCP 通信协议一致。
+容错性	内置参数校验、异常捕获，明确返回失败原因，不直接崩溃，便于 MCP 做降级 / 重试处理。
+可配置化	核心参数（如超时时间、模型阈值、调用限额）支持外部配置，不硬编码，便于生产环境动态调整。
+2. 标准化接口定义（MCP 与 Skill 通信核心）
+MCP 与 Agent Skills 之间采用HTTP/GRPC 同步通信，或消息队列（Kafka/RabbitMQ） 异步通信，入参、出参必须完全统一，以下为生产级通用 JSON 格式（推荐 GRPC 提升传输效率，HTTP 做兼容）。
+（1）标准化入参格式
+包含标识信息、业务参数、上下文、控制参数四大模块，租户 ID / 任务 ID 为必传，用于隔离和幂等性控制：
+json
+{
+  "skillId": "skill-excel-parse-v1.0", // 技能唯一标识（与注册中心元数据一致）
+  "taskId": "task-20260129-123456-abc", // MCP 分配的全局任务ID，用于幂等/链路追踪
+  "tenantId": "tenant-001", // 租户ID，用于租户隔离
+  "requestId": "req-8888-ffff", // 单次请求ID，链路追踪用
+  "params": { // 技能核心业务参数（自定义，需在元数据中声明Schema）
+    "fileUrl": "https://xxx.oss.com/file/xxx.xlsx",
+    "sheetName": "订单数据",
+    "startRow": 2
+  },
+  "context": { // MCP 传入的上下文数据（如会话上下文、全局上下文，可选）
+    "userName": "test",
+    "bizType": "order_analysis"
+  },
+  "control": { // 控制参数（MCP 传入，可选）
+    "timeout": 30, // 执行超时时间（秒），技能需遵守
+    "retryTimes": 2 // 允许重试次数
+  }
+}
+（2）标准化出参格式
+包含标识回传、执行状态、结果 / 错误、执行信息，状态仅分success/fail，结果和错误互斥：
+json
+{
+  "skillId": "skill-excel-parse-v1.0", // 回传技能ID
+  "taskId": "task-20260129-123456-abc", // 回传任务ID
+  "tenantId": "tenant-001", // 回传租户ID
+  "requestId": "req-8888-ffff", // 回传请求ID
+  "status": "success", // 执行状态：success/fail
+  "result": { // 成功结果（自定义，与入参params对应，状态为fail时为null）
+    "totalRows": 100,
+    "data": [{"订单号": "OD123", "金额": 100}, ...],
+    "headers": ["订单号", "金额", "时间"]
+  },
+  "error": { // 失败信息（状态为success时为null，必须包含code和msg）
+    "code": "PARAM_ERROR", // 错误码（自定义，如FILE_NOT_FOUND/timeout/MODEL_ERROR）
+    "msg": "文件URL为空，参数校验失败", // 错误描述，需清晰可排查
+    "detail": null // 详细错误栈（生产环境可按需关闭，避免敏感信息泄露）
+  },
+  "metrics": { // 执行指标（便于MCP/监控分析，必传）
+    "executeTime": 2.56, // 执行耗时（秒，保留2位小数）
+    "startTime": "2026-01-29 10:00:00", // 开始时间（UTC+8）
+    "endTime": "2026-01-29 10:00:02" // 结束时间（UTC+8）
+  }
+}
+3. 通用错误码规范
+错误码采用分类标识，便于 MCP 识别失败类型并做后续处理（如参数错误不重试，网络错误可重试），推荐格式：
+错误码分类	示例	说明	MCP 处理策略
+参数错误	PARAM_ERROR	入参缺失 / 格式错误 / 范围错误	直接返回，不重试
+资源错误	RES_ERROR	文件不存在 / 连接失败 / 权限不足	按需重试（如网络）
+执行超时	TIMEOUT	技能执行超过指定时间	重试，或触发熔断
+业务错误	BIZ_ERROR	业务逻辑校验失败（如数据为空）	直接返回，不重试
+系统错误	SYS_ERROR	技能内部崩溃 / 依赖服务异常	重试，记录告警
+限流错误	LIMIT_ERROR	技能达到调用限额 / 资源限制	延迟重试，或降级
+二、Agent Skills 服务核心架构
+Agent Skills 不是单个技能的集合，而是一套支撑技能全生命周期的服务体系，需配合 MCP 实现「注册 - 发现 - 调度 - 执行 - 反馈」，生产级架构分为四层，低耦合、可扩展，支持技能动态注册 / 注销 / 版本管理。
+plaintext
+┌─────────────────────────────────────────────────────────┐
+│ 接入层：HTTP/GRPC 网关、消息队列消费者（对接 MCP）│
+└───────────────────────────┬─────────────────────────────┘
+                            │
+┌───────────────────────────▼─────────────────────────────┐
+│ 核心层：技能注册中心、技能调度器、运行时管理器           │
+│  ├─ 注册中心：管理技能元数据、版本、状态、Schema         │
+│  ├─ 调度器：接收 MCP 请求，路由到对应技能实例           │
+│  └─ 运行时管理器：技能隔离执行、资源限制、超时控制       │
+└───────────────────────────┬─────────────────────────────┘
+                            │
+┌───────────────────────────▼─────────────────────────────┐
+│ 技能层：原子技能库（通用技能、行业技能、自定义技能）│
+│  ├─ 通用技能：文本/文件/数据/工具类（可直接复用）│
+│  ├─ 行业技能：金融/电商/医疗等垂直领域技能（按需开发）│
+│  └─ 自定义技能：企业个性化业务技能（支持用户自研接入）│
+└───────────────────────────┬─────────────────────────────┘
+                            │
+┌───────────────────────────▼─────────────────────────────┐
+│ 依赖层：基础组件（配置中心/日志/监控）、第三方依赖（模型/存储/工具）│
+└─────────────────────────────────────────────────────────┘
+各层核心功能与实现要点
+接入层：统一接收 MCP 的调用请求，同步请求走 HTTP/GRPC，异步长耗时任务走消息队列（如 Kafka）；内置请求校验（如签名 / 租户白名单），防止非法调用。
+推荐组件：Spring Cloud Gateway（HTTP）、gRPC-Java/Python（GRPC）、Kafka/RabbitMQ（异步）。
+核心层：Agent Skills 服务的「大脑」，生产级必做，避免技能散养：
+技能注册中心：存储所有技能的元数据（技能 ID、版本、名称、入参 / 出参 Schema、超时时间、资源要求、租户、状态），支持动态注册 / 注销，MCP 可实时拉取元数据做编排。推荐基于 Nacos/Consul/Etcd 实现，自带服务发现和配置推送。
+技能调度器：基于技能 ID 路由请求，支持负载均衡（如轮询 / 随机），对接运行时管理器分配执行实例。
+运行时管理器：生产级隔离执行的核心，限制每个技能的 CPU / 内存 / 网络资源，强制终止超时技能，防止单个技能崩溃影响整个服务。推荐基于 K8s/Podman（容器化）或 gVisor/Firecracker（沙箱化）实现。
+技能层：核心业务实现，按「单一职责」拆分为原子技能，所有技能遵循统一开发规范，可独立开发、测试、部署。
+依赖层：复用成熟基础组件，避免自研；第三方依赖（如大模型、对象存储、数据库）通过配置中心动态配置，支持多环境切换（开发 / 测试 / 生产）。
+三、Agent Skills 标准化开发流程
+从需求分析到生产上线，遵循标准化流程，保证技能的可用性、可维护性和兼容性，适配 MCP 调度要求，共6 步，适用于所有类型技能开发。
+步骤 1：需求分析与技能拆分
+明确技能的核心功能，严格遵循单一职责，避免功能叠加（如「文本翻译」仅做翻译，不包含文本摘要）。
+确定技能的输入 / 输出：明确入参的必选 / 可选参数、格式、范围，出参的返回结构、数据类型。
+评估技能的非功能需求：执行超时时间、QPS 要求、资源占用（CPU / 内存）、是否需要异步执行。
+反例：开发「电商订单处理技能」→ 错误，应拆分为「订单查询」「订单状态更新」「订单导出」三个原子技能。
+正例：开发「订单查询技能」→ 仅根据订单号 / 用户 ID 查询订单信息，输入为订单号 / 用户 ID，输出为订单详情。
+步骤 2：定义元数据与接口 Schema
+在技能注册中心预定义技能元数据，包含核心信息（后续可动态注册）：
+json
+{
+  "skillId": "skill-order-query-v1.0",
+  "skillName": "电商订单查询技能",
+  "skillDesc": "根据订单号/用户ID查询电商订单基础信息",
+  "version": "1.0",
+  "tenantId": "tenant-002", // 公共技能为public，私有技能为具体租户ID
+  "status": "draft", // 状态：draft/online/offline
+  "inputSchema": { // 入参Schema，JSON Schema格式，MCP 用于参数校验
+    "type": "object",
+    "required": ["taskId", "tenantId"],
+    "properties": {
+      "params": {
+        "type": "object",
+        "properties": {
+          "orderNo": {"type": "string"},
+          "userId": {"type": "string"}
+        },
+        "oneOf": [{"required": ["orderNo"]}, {"required": ["userId"]}]
+      }
+    }
+  },
+  "outputSchema": { // 出参Schema，MCP 用于结果解析
+    "type": "object",
+    "properties": {
+      "result": {
+        "type": "object",
+        "properties": {
+          "orderNo": {"type": "string"},
+          "userId": {"type": "string"},
+          "amount": {"type": "number"},
+          "status": {"type": "string"}
+        }
+      }
+    }
+  },
+  "timeout": 10, // 默认执行超时时间（秒）
+  "maxQps": 100, // 最大QPS限制
+  "resource": { // 资源要求
+    "cpu": "0.5核",
+    "memory": "512M"
+  },
+  "isAsync": false // 是否异步执行
+}
+入参 / 出参采用JSON Schema 定义，MCP 和技能自身均可基于 Schema 做参数校验，避免格式错误。
+步骤 3：技能核心逻辑开发
+遵循标准化接口和容错性原则，开发核心业务逻辑，必须包含：参数校验、异常捕获、幂等性控制、执行指标统计，以下为通用开发模板（Python/Java 均适用），核心逻辑可替换为任意业务功能。
+通用开发模板（Python 版，易上手、适合快速开发）
+python
+运行
+import json
+import time
+from typing import Dict, Optional
+
+# 技能元数据（与注册中心一致，本地做兜底）
+SKILL_METADATA = {
+    "skillId": "skill-order-query-v1.0",
+    "timeout": 10,
+    "skillName": "电商订单查询技能"
+}
+
+class OrderQuerySkill:
+    """订单查询技能 - 遵循生产级开发规范"""
+    def __init__(self):
+        # 初始化依赖（如数据库连接、配置中心拉取参数）
+        self.db_config = self._get_db_config()
+        self.conn = self._init_db_conn()
+
+    def _get_db_config(self) -> Dict:
+        """从配置中心拉取数据库配置，避免硬编码"""
+        # 生产级：对接Nacos/Apollo，拉取对应环境配置
+        return {
+            "host": "127.0.0.1",
+            "port": 3306,
+            "user": "root",
+            "password": "123456",
+            "db": "ecommerce"
+        }
+
+    def _init_db_conn(self):
+        """初始化数据库连接（生产级：使用连接池）"""
+        import pymysql
+        return pymysql.connect(** self.db_config)
+
+    def _check_params(self, params: Dict) -> Optional[str]:
+        """参数校验：返回None表示校验通过，否则返回错误信息"""
+        if not params.get("orderNo") and not params.get("userId"):
+            return "订单号和用户ID不能同时为空"
+        if params.get("orderNo") and len(params.get("orderNo")) < 6:
+            return "订单号长度不能小于6位"
+        return None
+
+    def _do_biz(self, params: Dict) -> Dict:
+        """核心业务逻辑：订单查询"""
+        cursor = self.conn.cursor(pymysql.cursors.DictCursor)
+        if params.get("orderNo"):
+            sql = "SELECT orderNo, userId, amount, status FROM order_info WHERE orderNo = %s"
+            cursor.execute(sql, (params.get("orderNo"),))
+        else:
+            sql = "SELECT orderNo, userId, amount, status FROM order_info WHERE userId = %s LIMIT 10"
+            cursor.execute(sql, (params.get("userId"),))
+        result = cursor.fetchall()
+        cursor.close()
+        return {"data": result}
+
+    def _ensure_idempotent(self, task_id: str) -> bool:
+        """幂等性控制：基于taskId判断是否已执行（生产级：对接Redis/数据库）"""
+        # 简化实现：实际需存储已执行的taskId，设置过期时间
+        executed_task_ids = set()
+        if task_id in executed_task_ids:
+            return False
+        executed_task_ids.add(task_id)
+        return True
+
+    def execute(self, input_data: Dict) -> Dict:
+        """
+        技能执行核心方法 - 标准化入口
+        :param input_data: 标准化入参
+        :return: 标准化出参
+        """
+        # 1. 初始化返回结果（回传所有标识信息）
+        output = {
+            "skillId": input_data.get("skillId", SKILL_METADATA["skillId"]),
+            "taskId": input_data.get("taskId", ""),
+            "tenantId": input_data.get("tenantId", ""),
+            "requestId": input_data.get("requestId", ""),
+            "status": "success",
+            "result": None,
+            "error": None,
+            "metrics": {
+                "executeTime": 0,
+                "startTime": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+                "endTime": ""
+            }
+        }
+        start_time = time.time()
+
+        try:
+            # 2. 幂等性校验
+            task_id = output["taskId"]
+            if not self._ensure_idempotent(task_id):
+                raise Exception("重复调用，幂等性校验失败", "BIZ_ERROR")
+
+            # 3. 提取参数并校验
+            params = input_data.get("params", {})
+            param_error = self._check_params(params)
+            if param_error:
+                raise Exception(param_error, "PARAM_ERROR")
+
+            # 4. 执行核心业务逻辑
+            biz_result = self._do_biz(params)
+            output["result"] = biz_result
+
+        except Exception as e:
+            # 5. 异常捕获与封装（支持自定义错误码）
+            output["status"] = "fail"
+            error_msg = str(e.args[0]) if len(e.args) > 0 else "未知错误"
+            error_code = e.args[1] if len(e.args) > 1 else "SYS_ERROR"
+            output["error"] = {
+                "code": error_code,
+                "msg": error_msg,
+                "detail": None  # 生产环境关闭错误栈
+            }
+
+        finally:
+            # 6. 统计执行指标（必做）
+            end_time = time.time()
+            output["metrics"]["executeTime"] = round(end_time - start_time, 2)
+            output["metrics"]["endTime"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(end_time))
+            # 7. 关闭资源（如数据库连接）
+            if hasattr(self, "conn") and self.conn.open:
+                self.conn.close()
+
+        return output
+
+# 生产级入口：对接HTTP/GRPC网关
+if __name__ == "__main__":
+    # 模拟MCP传入的标准化入参
+    mock_input = {
+        "skillId": "skill-order-query-v1.0",
+        "taskId": "task-20260129-7890-xyz",
+        "tenantId": "tenant-002",
+        "requestId": "req-9999-eeee",
+        "params": {"orderNo": "OD789012"}
+    }
+    # 执行技能
+    skill = OrderQuerySkill()
+    result = skill.execute(mock_input)
+    # 打印结果（生产级：返回给MCP/上报到监控）
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+关键开发要点
+所有外部依赖（数据库、大模型、对象存储）通过配置中心拉取，不硬编码；
+所有资源（连接、文件、句柄）在finally中关闭，防止资源泄漏；
+异常捕获需区分错误类型，抛出自定义错误码，便于 MCP 处理；
+幂等性控制基于taskId，生产级需对接Redis / 数据库实现分布式去重，而非本地集合。
+步骤 4：单元测试与联调
+单元测试：针对核心方法（参数校验、业务逻辑、异常处理）编写用例，覆盖正常场景、异常场景、边界场景（如入参为空、订单号不存在、数据库连接失败）；
+推荐工具：Python（pytest）、Java（JUnit5）。
+本地联调：模拟 MCP 传入标准化入参，测试技能的执行结果是否符合标准化出参要求，错误码、执行指标是否正确。
+MCP 联调：将技能注册到注册中心，通过 MCP 发起真实调用，测试「注册 - 发现 - 调度 - 执行 - 反馈」全链路是否通畅。
+步骤 5：技能注册与灰度发布
+动态注册：将技能元数据（含版本、Schema、资源要求）注册到技能注册中心，状态设为online，MCP 可实时拉取并编排；
+灰度发布：生产级上线优先采用灰度发布，将技能流量切分（如 10% 流量），观察执行成功率、耗时、错误率，无问题后全量上线；
+版本管理：技能更新时发布新版本（如v1.1），旧版本（v1.0）保留一段时间，支持回滚，避免新版本问题影响业务。
+步骤 6：生产监控与迭代优化
+监控埋点：技能执行的成功率、耗时、QPS、错误码分布需上报到监控平台（Prometheus/Grafana），设置告警阈值（如成功率低于 99%、耗时超过 5s）；
+日志记录：记录关键操作日志（请求 ID、taskId、入参关键信息、执行结果），便于问题排查，日志需符合ELK/Loki 日志规范；
+迭代优化：根据监控数据和业务反馈，优化技能性能（如加缓存、优化 SQL）、修复 BUG、补充功能（如新增查询条件），发布新版本。
+四、常见技能类型与开发要点
+Agent Skills 按业务场景可分为通用技能和行业技能，通用技能可直接复用，行业技能按需开发，以下为生产级高频技能类型的开发要点和核心实现，覆盖 80% 的业务场景。
+类型 1：文本处理类技能（最基础，对接大模型）
+常见技能：文本摘要、文本分类、关键词提取、语法纠错、机器翻译、情感分析。
+核心依赖：大模型（如 GPT / 文心一言 / 通义千问）、开源模型（BERT/LLaMA）。
+开发要点：
+大模型调用通过API 封装，设置超时时间和重试次数，避免调用失败；
+核心参数（如摘要长度、翻译目标语言）作为入参，支持用户自定义；
+对大模型返回结果做格式校验和清洗，保证出参标准化。
+示例：文本摘要技能（已在之前章节给出，可直接复用）。
+类型 2：文件处理类技能
+常见技能：Excel/Word/PDF 解析、文件格式转换（如 PDF 转 Excel）、大文件分片读取、文件内容提取。
+核心依赖：Python（pandas/openpyxl/PyPDF2）、Java（POI/itext）。
+开发要点：
+支持远程文件 URL（如 OSS/S3）和本地文件，优先处理远程文件（生产级无本地存储）；
+大文件采用分片读取，避免内存溢出；
+设置文件大小限制，防止超大文件占用过多资源；
+对文件格式做校验，避免非目标格式文件传入（如将 txt 文件当作 Excel 解析）。
+类型 3：数据操作类技能
+常见技能：MySQL/PostgreSQL/Redis 数据查询、Elasticsearch 全文检索、数据导出（如查询结果转 Excel）。
+核心依赖：数据库驱动、ORM 框架（SQLAlchemy/MyBatis）。
+开发要点：
+采用数据库连接池，避免频繁创建 / 关闭连接；
+对 SQL 做防注入处理（如使用参数化查询），禁止直接拼接 SQL；
+限制查询结果条数，避免大数据量查询导致超时；
+仅开放查询权限，写入 / 删除操作单独拆分为技能，并做权限控制。
+类型 4：API 调用类技能
+常见技能：第三方 API 调用（天气 / 快递 / 支付）、内部系统 API 调用（如 ERP/CRM）。
+核心依赖：HTTP 客户端（requests/OkHttp）。
+开发要点：
+API 地址、密钥、请求头通过配置中心拉取，支持多环境切换；
+对 API 返回结果做标准化转换，将第三方接口的返回格式转为 Agent Skills 的统一出参；
+内置熔断降级机制，当第三方 API 不可用时，返回兜底结果；
+记录 API 调用日志（请求参数、返回结果、耗时），便于排查跨系统问题。
+类型 5：工具类技能
+常见技能：计算器、日期转换、JSON 格式化 / 解析、加密解密（MD5/AES）、UUID 生成。
+核心特点：无外部依赖、执行速度快、高可用。
+开发要点：
+核心方法封装为工具类，避免重复实现；
+对入参做范围校验（如日期格式、加密密钥长度）；
+支持多格式输出（如日期转换支持 yyyy-MM-dd/yyyyMMdd 等格式）。
+五、生产级优化与关键保障
+开发完成的技能需做生产级优化，解决性能、安全、稳定性问题，避免在高并发、高可用的生产环境中出现故障，以下为必做的优化点和保障措施。
+1. 性能优化
+连接池化：数据库、Redis、HTTP 客户端均采用连接池，设置合理的核心连接数 / 最大连接数，避免频繁创建连接。
+缓存优化：对高频查询的静态数据 / 热点数据做缓存（如 Redis），设置合理的过期时间，减少下游依赖调用。
+异步处理：长耗时技能（如大文件处理、多 API 并行调用）采用异步执行，通过消息队列解耦，MCP 轮询 / 回调获取结果。
+资源优化：对计算密集型技能做并行计算（如多文件同时解析），对 IO 密集型技能做异步 IO，提升执行效率。
+2. 安全保障（生产级重中之重）
+租户隔离：基于tenantId做数据隔离，禁止跨租户访问数据，技能注册时区分公共技能和私有技能。
+参数校验：严格校验入参的格式、范围、长度，防止 SQL 注入、XSS 攻击、命令注入（如文件处理技能禁止传入../路径）。
+沙箱隔离：技能运行在独立沙箱 / 容器中，限制系统调用、文件访问、网络访问，防止恶意技能 / 漏洞技能攻击主机。
+权限控制：技能对接的底层资源（数据库、对象存储、API）采用最小权限原则，仅开放必要的操作权限。
+数据加密：对敏感数据（如用户密码、订单金额）做传输加密（HTTPS/GRPC TLS）和存储加密（AES），避免数据泄露。
+3. 稳定性保障
+超时控制：技能内部设置多层超时（如大模型调用超时、数据库查询超时、整体执行超时），强制终止超时任务。
+异常重试：对临时故障（网络抖动、数据库连接失败、第三方 API 超时）做指数退避重试，避免无限重试。
+熔断降级：基于熔断器模式（如 Sentinel/Hystrix），当技能失败率达到阈值时，触发熔断，暂时屏蔽调用，避免故障扩散；熔断后返回兜底结果，保障核心业务可用。
+资源限制：限制每个技能的CPU / 内存 / 磁盘 IO / 网络带宽，防止单个技能占用过多资源，导致其他技能不可用。
+高可用部署：技能实例集群部署，配合 K8s 实现故障转移和动态扩缩容，当某个实例崩溃时，流量自动切分到其他实例。
+4. 可观测性保障
+指标监控：采集技能的核心指标（QPS、成功率、平均耗时、错误码分布、资源使用率），通过 Grafana 做可视化展示，设置告警阈值。
+全链路追踪：基于requestId/taskId实现全链路追踪（如 Jaeger/Zipkin），追踪从 MCP 到技能的整个调用链路，便于定位性能瓶颈和问题。
+日志聚合：将技能的操作日志、错误日志、访问日志聚合到ELK/Loki，支持按 requestId/taskId/tenantId 检索，便于问题排查。
+健康检查：技能提供健康检查接口（/health），K8s/MCP 定期调用，当技能不健康时，自动下线并重启实例。
+六、Agent Skills 与 MCP 协同关键要点
+Agent Skills 无法独立工作，需与 MCP 紧密协同，实现「调度 - 执行 - 反馈」的闭环，生产级协同需保证两个统一、两个互通：
+协议统一：MCP 与 Agent Skills 之间的通信协议、入参出参格式完全统一，避免格式兼容问题；
+元数据统一：技能的元数据（技能 ID、版本、Schema）在 MCP 和 Agent Skills 的注册中心中保持一致，MCP 基于元数据做技能编排和参数校验；
+状态互通：Agent Skills 实时将技能的运行状态（在线 / 离线 / 熔断 / 限流）上报给 MCP，MCP 基于状态做调度决策（如不调度熔断的技能）；
+数据互通：Agent Skills 将技能的执行结果、执行指标、错误信息实时反馈给 MCP，MCP 基于这些数据做后续编排（如技能执行失败则切换兜底技能）和监控分析。
+总结
+Agent Skills 开发的核心不是「实现业务逻辑」，而是在标准化、隔离化、可复用的前提下实现业务逻辑，生产级落地的关键要点：
+所有技能遵循单一职责、无状态、幂等性、标准化接口四大原则，这是与 MCP 协同的基础；
+搭建Agent Skills 服务体系，包含注册中心、运行时管理器、接入层，避免技能散养，支持动态注册 / 注销 / 版本管理；
+开发流程标准化，从需求拆分到生产监控，每一步都要保证技能的可用性、可维护性和兼容性；
+生产级优化必须做性能、安全、稳定性、可观测性四大保障，否则无法支撑高并发、高可用的业务场景；
+与 MCP 保持协议统一、元数据统一、状态互通、数据互通，实现闭环调度。
+按照以上规范和流程开发的 Agent Skills，可直接对接 MCP 实现编排调度，支撑智能体的复杂业务能力，同时具备高可用、可扩展、可运维的生产级特性。

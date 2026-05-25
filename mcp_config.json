@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "mcp-agent-server": {
+      "command": "python",
+      "args": ["-m", "mcp_agent_server.server"],
+      "cwd": "/root/aaa/mcp",
+      "env": {
+        "PYTHONPATH": "/root/aaa/mcp/src"
+      }
+    }
+  }
+}

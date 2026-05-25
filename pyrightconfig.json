@@ -1,0 +1,8 @@
+{
+  "include": ["src", "examples", "tests"],
+  "extraPaths": ["src"],
+  "pythonVersion": "3.10",
+  "typeCheckingMode": "basic",
+  "reportMissingImports": false,
+  "reportMissingModuleSource": false
+}
